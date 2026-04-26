@@ -2,120 +2,171 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
-from dsp_utils import apply_bandpass_filter, detect_r_peaks
+import os
 
-try:
-    from scipy.datasets import electrocardiogram
-except ImportError:
-    from scipy.misc import electrocardiogram
+from dsp_utils import (
+    load_data, preprocess_signal, compute_fft, 
+    extract_band_power, classify_signal, sliding_window_analysis
+)
 
-st.set_page_config(page_title="ECG DSP Analyzer", page_icon="🫀", layout="wide")
+st.set_page_config(page_title="EEG Signal Classifier", page_icon="🧠", layout="wide")
 
-st.title("🫀 ECG Signal Processing Web App")
-st.markdown("Analyze ECG signals using core digital signal processing techniques like discrete-time filters and feature extraction.")
+st.title("🧠 EEG Signal Classification")
+st.markdown("""
+This application analyzes EEG (brain wave) signals using core **Digital Signal Processing (DSP)** techniques. 
+It filters the data, applies Fast Fourier Transform (FFT) with windowing, and classifies the user's brain state based on standard frequency bands.
+""")
 
-# --- Sidebar Controls ---
-st.sidebar.header("Data Input")
-data_source = st.sidebar.radio("Choose Data Source", ["Built-in Dataset", "Upload CSV"])
+# --- Sidebar Configuration ---
+st.sidebar.header("⚙️ Configuration")
 
-fs = 360 # Default sampling rate for scipy ECG dataset
+data_source = st.sidebar.radio("Data Source", ["Use Synthetic Data (Default)", "Upload Data"])
 
-if data_source == "Upload CSV":
-    uploaded_file = st.sidebar.file_uploader("Upload an ECG CSV file (1 column containing signal values)", type=["csv"])
+# Default values
+fs = 256
+signal = None
+
+if data_source == "Upload Data":
+    uploaded_file = st.sidebar.file_uploader("Upload EEG CSV/Excel file (1 column of voltage data)", type=["csv", "xlsx", "xls"])
     if uploaded_file is not None:
-        try:
-            df = pd.read_csv(uploaded_file, header=None)
-            raw_signal = df.iloc[:, 0].dropna().values
-            fs_input = st.sidebar.number_input("Sampling Rate (Hz)", min_value=1, value=360, step=1)
-            fs = fs_input
-        except Exception as e:
-            st.error(f"Error reading CSV: {e}")
-            st.stop()
+        signal = load_data(uploaded_file)
+        fs = st.sidebar.number_input("Sampling Frequency (Hz)", min_value=1, value=256, step=1)
     else:
-        st.info("Please upload a CSV file to begin, or switch to the Built-in Dataset.")
+        st.info("Please upload a CSV or Excel file or switch to Synthetic Data.")
         st.stop()
 else:
-    # Use scipy's built-in electrocardiogram signal
-    full_signal = electrocardiogram()
-    fs = 360
-    # Provide a slider to select which 10-second window to view
-    max_start = int(len(full_signal)/fs) - 10
-    start_time = st.sidebar.slider("Select Window Start Time (s)", min_value=0, max_value=max_start, value=15)
-    
-    start_idx = start_time * fs
-    end_idx = (start_time + 10) * fs
-    raw_signal = full_signal[start_idx:end_idx]
-
-st.sidebar.header("DSP Filter Options")
-st.sidebar.markdown("Configure discrete-time High-Pass (removes baseline wander) and Low-Pass (removes high-frequency noise) filters.")
-
-lowcut = st.sidebar.slider("High-Pass Cutoff (Hz)", min_value=0.1, max_value=5.0, value=0.5, step=0.1)
-highcut = st.sidebar.slider("Low-Pass Cutoff (Hz)", min_value=10.0, max_value=100.0, value=40.0, step=1.0)
-filter_order = st.sidebar.slider("Filter Order", min_value=1, max_value=8, value=4)
-
-# --- Processing Pipeline ---
-with st.spinner("Applying digital filters..."):
-    filtered_signal = apply_bandpass_filter(raw_signal, lowcut, highcut, fs, order=filter_order)
-    r_peaks = detect_r_peaks(filtered_signal, fs)
-
-# --- Feature Extraction / Metrics ---
-time_axis = np.arange(len(raw_signal)) / fs
-num_beats = len(r_peaks)
-
-# Calculate Heart Rate (BPM)
-duration_mins = len(raw_signal) / fs / 60.0
-bpm = int(num_beats / duration_mins) if duration_mins > 0 else 0
+    # Use synthetic data
+    sample_path = os.path.join(os.path.dirname(__file__), 'sample_eeg.csv')
+    if not os.path.exists(sample_path):
+        st.error("Sample data not found. Please generate it using generate_sample.py")
+        st.stop()
+    signal = load_data(sample_path)
+    fs = 256
+    st.sidebar.info("Using built-in sample data (Mixed frequencies, Alpha dominant).")
 
 st.sidebar.markdown("---")
-st.sidebar.success("Signal Processed Successfully!")
+view_mode = st.sidebar.radio("Analysis Mode", ["Full Signal View", "Sliding Window View"])
 
-# Display metrics
-st.subheader("Physiological Metrics")
-col1, col2, col3 = st.columns(3)
-with col1:
-    st.metric("Sampling Rate", f"{fs} Hz")
-with col2:
-    st.metric("Detected R-Peaks", f"{num_beats} peaks")
-with col3:
-    st.metric("Estimated Heart Rate", f"{bpm} BPM")
+# Filter settings
+lowcut = 0.5
+highcut = 30.0
 
-st.markdown("---")
-st.subheader("Interactive Signal Visualization")
+# --- Process Signal ---
+# 1. Preprocess (Bandpass filter & DC removal)
+filtered_sig, power_before, power_after = preprocess_signal(signal, fs, lowcut, highcut)
 
-tab1, tab2 = st.tabs(["Processed Signal & Peaks", "Raw vs. Filtered Signal"])
+# Calculate naive SNR metric (Signal Power / Out-of-band Noise Power removed)
+noise_removed = power_before - power_after
+snr_db = 10 * np.log10(power_after / noise_removed) if noise_removed > 0 else 0
 
-with tab1:
-    fig1 = go.Figure()
-    fig1.add_trace(go.Scatter(x=time_axis, y=filtered_signal, mode='lines', 
-                              name='Filtered Signal', line=dict(color='#00FF7F', width=1.5)))
+if view_mode == "Full Signal View":
+    # 2. Compute FFT
+    freqs, mags = compute_fft(filtered_sig, fs, use_window=True)
     
-    if len(r_peaks) > 0:
-        fig1.add_trace(go.Scatter(x=time_axis[r_peaks], y=filtered_signal[r_peaks], mode='markers', 
-                                  name='Detected R-Peaks', 
-                                  marker=dict(color='red', size=10, symbol='cross', line=dict(width=1, color='darkred'))))
+    # 3. Extract Band Powers
+    abs_powers, norm_powers = extract_band_power(freqs, mags)
+    
+    # 4. Classify State
+    state, dominant_band = classify_signal(norm_powers)
+    
+    # --- UI Display ---
+    st.markdown("---")
+    
+    # Color-coded result box
+    state_colors = {
+        'RELAXED': '#81C784', # Soft Green
+        'ALERT': '#E57373',   # Soft Red
+        'DROWSY': '#FFD54F',  # Soft Yellow
+        'SLEEP': '#64B5F6'    # Soft Blue
+    }
+    color = state_colors.get(state, '#6c757d')
+    
+    st.markdown(f"""
+    <div style="background-color: {color}; padding: 20px; border-radius: 10px; text-align: center; color: white;">
+        <h2>Brain State: <b>{state}</b></h2>
+        <h4>Dominant Frequency Band: <b>{dominant_band}</b></h4>
+    </div>
+    """, unsafe_allow_html=True)
+    
+    # Educational Context
+    band_explanations = {
+        'Delta': "Delta waves (0.5–4 Hz) are the slowest brain waves and indicate deep, dreamless sleep.",
+        'Theta': "Theta waves (4–8 Hz) indicate a state of drowsiness, deep meditation, or the early stages of sleep.",
+        'Alpha': "Alpha waves (8–13 Hz) indicate a relaxed, calm, and lucid mental state (often with eyes closed).",
+        'Beta':  "Beta waves (13–30 Hz) indicate an active, alert, and focused state of mind."
+    }
+    st.info(f"💡 **ECE Insight:** {band_explanations.get(dominant_band, '')} By analyzing the frequency domain via FFT, we can isolate this dominant rhythm.")
+    
+    st.markdown("---")
+    
+    # Signal Quality Metrics
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Sampling Frequency", f"{fs} Hz")
+    col2.metric("Filtered Power Contribution", f"{(power_after/power_before)*100:.1f}%")
+    col3.metric("Estimated SNR", f"{snr_db:.2f} dB")
+    
+    # Visualizations
+    tab1, tab2, tab3 = st.tabs(["Time Domain", "Frequency Spectrum (FFT)", "Band Powers"])
+    
+    time_axis = np.arange(len(signal)) / fs
+    
+    with tab1:
+        st.subheader("Time Domain Signal")
+        st.markdown("**Concept:** The raw signal contains DC offsets and high-frequency noise. The Butterworth bandpass filter isolates the 0.5-30 Hz region.")
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=time_axis, y=signal, name="Raw Signal", line=dict(color='rgba(0,0,0,0.1)')))
+        fig.add_trace(go.Scatter(x=time_axis, y=filtered_sig, name="Filtered Signal", line=dict(color='#4DB6AC')))
+        fig.update_layout(xaxis_title="Time (s)", yaxis_title="Amplitude (uV)", template="simple_white", height=400)
+        st.plotly_chart(fig, use_container_width=True)
         
-    fig1.update_layout(title="Band-pass Filtered ECG Signal Identifying R-Peaks", 
-                       xaxis_title="Time (seconds)", yaxis_title="Amplitude (mV)", 
-                       template="plotly_dark", height=500, hovermode="x unified")
-    st.plotly_chart(fig1, use_container_width=True)
+    with tab2:
+        st.subheader("Frequency Spectrum")
+        st.markdown("**Concept:** FFT with a Hamming window converts time-series to frequency components while minimizing spectral leakage.")
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=freqs, y=mags, name="Magnitude", fill='tozeroy', line=dict(color='#7986CB')))
+        # Restrict x-axis to our bands of interest
+        fig.update_layout(xaxis_title="Frequency (Hz)", yaxis_title="Magnitude", xaxis=dict(range=[0, 35]), template="simple_white", height=400)
+        st.plotly_chart(fig, use_container_width=True)
+        
+    with tab3:
+        st.subheader("Normalized Band Power (%)")
+        st.markdown("**Concept:** Integrating the area under the FFT spectrum for specific bands gives the relative power distribution.")
+        bands = list(norm_powers.keys())
+        powers = list(norm_powers.values())
+        
+        # Display text values
+        val_str = ", ".join([f"{b}: {p:.1f}%" for b, p in norm_powers.items()])
+        st.write(f"**Values:** {val_str}")
+        
+        fig = go.Figure([go.Bar(x=bands, y=powers, marker_color=['#64B5F6', '#FFD54F', '#81C784', '#E57373'])])
+        fig.update_layout(xaxis_title="Frequency Band", yaxis_title="Normalized Power (%)", template="simple_white", height=400)
+        st.plotly_chart(fig, use_container_width=True)
 
-with tab2:
-    fig2 = go.Figure()
-    fig2.add_trace(go.Scatter(x=time_axis, y=raw_signal, mode='lines', 
-                              name='Raw Noisy Signal', line=dict(color='rgba(255, 255, 255, 0.3)', width=1)))
-    fig2.add_trace(go.Scatter(x=time_axis, y=filtered_signal, mode='lines', 
-                              name='Filtered Signal', line=dict(color='#00FF7F', width=2)))
+else:
+    # --- Sliding Window View ---
+    st.subheader("Sliding Window Analysis (STFT Concept)")
+    st.markdown("**Concept:** The Short-Time Fourier Transform (STFT) analyzes how frequency content changes over time by sliding a window across the signal.")
     
-    fig2.update_layout(title="Noise Suppression: Raw vs Filtered Benchmark", 
-                       xaxis_title="Time (seconds)", yaxis_title="Amplitude (mV)", 
-                       template="plotly_dark", height=500, hovermode="x unified")
-    st.plotly_chart(fig2, use_container_width=True)
-
-st.markdown("""
-### DSP Pipeline Summary:
-1. **Raw ECG Capture**: Signal loaded directly mapping time series data points.
-2. **Band-pass Filtering**:
-   - `High-Pass Filter`: Suppresses extremely low-frequency noise (like breathing variations/baseline wander).
-   - `Low-Pass Filter`: Cuts out 50/60 Hz power-line interference and high-frequency muscle artifact chatter.
-3. **Peak Detection**: Algorithms threshold the integrated and squared derivative of the filtered data to robustly locate localized QRS complexes, which corresponds directly to the heart's ventricular depolarization.
-""")
+    with st.spinner("Computing STFT across sliding windows..."):
+        time_points, trend_data, states = sliding_window_analysis(signal, fs, window_sec=2.0, overlap_sec=1.0)
+    
+    fig = go.Figure()
+    colors = {'Delta': '#64B5F6', 'Theta': '#FFD54F', 'Alpha': '#81C784', 'Beta': '#E57373'}
+    
+    for band in trend_data.keys():
+        fig.add_trace(go.Scatter(x=time_points, y=trend_data[band], name=f"{band} (%)", line=dict(color=colors[band], width=2)))
+        
+    fig.update_layout(
+        title="Band Power Trends over Time",
+        xaxis_title="Time (s)",
+        yaxis_title="Normalized Power (%)",
+        template="simple_white",
+        height=500,
+        hovermode="x unified"
+    )
+    st.plotly_chart(fig, use_container_width=True)
+    
+    # State Timeline
+    st.subheader("Brain State Timeline")
+    timeline_df = pd.DataFrame({"Time (s)": time_points, "Detected State": states})
+    st.dataframe(timeline_df.T, use_container_width=True)
